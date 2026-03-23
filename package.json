@@ -1,6 +1,6 @@
 {
 	"name": "@homfy/shelly",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Shelly Gen2 plugin for Homfy",
 	"license": "MIT",
 	"author": "Kaspars Dancis",
@@ -16,7 +16,7 @@
 		"build": "tsgo"
 	},
 	"dependencies": {
-		"homfy": "^0.1.0",
+		"homfy": "^0.1.2",
 		"bonjour-service": "^1.3.0"
 	},
 	"devDependencies": {
