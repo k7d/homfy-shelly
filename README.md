@@ -1,3 +1,3 @@
-# @homfy/shelly
+# 🔺 Homfy Shelly
 
 Shelly plugin for [Homfy home automation server](https://github.com/k7d/homfy).
