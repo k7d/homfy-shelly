@@ -98,11 +98,7 @@ const migrateConfig = (raw: Record<string, any>): ShellyDeviceConfig => {
 
 // ── HTTP API ────────────────────────────────────────────────
 
-const rpc = async (
-  host: string,
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<void> => {
+const rpc = async (host: string, method: string, params: Record<string, unknown> = {}): Promise<void> => {
   const res = await fetch(`http://${host}/rpc/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -147,12 +143,8 @@ const connectWs = (
   };
 
   ws.addEventListener("open", () => {
-    ws.send(
-      JSON.stringify({ jsonrpc: "2.0", id: rpcId++, src: "homfy", method: "Shelly.GetStatus" }),
-    );
-    ws.send(
-      JSON.stringify({ jsonrpc: "2.0", id: rpcId++, src: "homfy", method: "Shelly.GetDeviceInfo" }),
-    );
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: rpcId++, src: "homfy", method: "Shelly.GetStatus" }));
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: rpcId++, src: "homfy", method: "Shelly.GetDeviceInfo" }));
   });
 
   ws.addEventListener("message", (event: MessageEvent) => {
@@ -300,10 +292,8 @@ export default function (plugin: PluginAPI) {
   // Persisted in ~/.homfy/config/shelly/shelly.json alongside hardware objects.
 
   const savedConfig = plugin.config.load<Record<string, unknown>>(plugin.pluginId);
-  let discoveryInterval =
-    typeof savedConfig?.discoveryInterval === "number" ? savedConfig.discoveryInterval : 60000;
-  let trackFirmware =
-    typeof savedConfig?.trackFirmware === "boolean" ? savedConfig.trackFirmware : false;
+  let discoveryInterval = typeof savedConfig?.discoveryInterval === "number" ? savedConfig.discoveryInterval : 60000;
+  let trackFirmware = typeof savedConfig?.trackFirmware === "boolean" ? savedConfig.trackFirmware : false;
 
   const configObject = plugin.registerObject(plugin.pluginId, { name: plugin.pluginId });
   configObject.defineProperty("config.discoveryInterval", {
@@ -353,11 +343,7 @@ export default function (plugin: PluginAPI) {
 
     // Track all property names for reset on disconnect
     const allPropertyNames: string[] = [];
-    const define = (
-      comp: ShellyComponentConfig,
-      key: string,
-      def: Parameters<typeof obj.defineProperty>[1],
-    ) => {
+    const define = (comp: ShellyComponentConfig, key: string, def: Parameters<typeof obj.defineProperty>[1]) => {
       const name = p(comp, key);
       obj.defineProperty(name, def);
       allPropertyNames.push(name);
@@ -456,11 +442,7 @@ export default function (plugin: PluginAPI) {
       obj.defineProperty("firmware.installedVersion", { type: "string", writable: false });
       obj.defineProperty("firmware.latestVersion", { type: "string", writable: false });
       obj.defineProperty("firmware.updateAvailable", { type: "boolean", writable: false });
-      allPropertyNames.push(
-        "firmware.installedVersion",
-        "firmware.latestVersion",
-        "firmware.updateAvailable",
-      );
+      allPropertyNames.push("firmware.installedVersion", "firmware.latestVersion", "firmware.updateAvailable");
     }
 
     // ── Availability ──────────────────────────────────────
@@ -502,11 +484,9 @@ export default function (plugin: PluginAPI) {
                 if ("apower" in data) obj.set(p(comp, "power"), data.apower);
                 if ("voltage" in data) obj.set(p(comp, "voltage"), data.voltage);
                 if ("current" in data) obj.set(p(comp, "current"), data.current);
-                if (data.aenergy && "total" in data.aenergy)
-                  obj.set(p(comp, "energy"), data.aenergy.total);
+                if (data.aenergy && "total" in data.aenergy) obj.set(p(comp, "energy"), data.aenergy.total);
               }
-              if (data.temperature && "tC" in data.temperature)
-                obj.set(p(comp, "temperature"), data.temperature.tC);
+              if (data.temperature && "tC" in data.temperature) obj.set(p(comp, "temperature"), data.temperature.tC);
               break;
             }
             case "input": {
@@ -515,15 +495,13 @@ export default function (plugin: PluginAPI) {
             }
             case "cover": {
               if ("state" in data) obj.set(p(comp, "state"), data.state);
-              if ("current_pos" in data && data.current_pos !== null)
-                obj.set(p(comp, "position"), data.current_pos);
+              if ("current_pos" in data && data.current_pos !== null) obj.set(p(comp, "position"), data.current_pos);
               if (comp.metering) {
                 if ("apower" in data) obj.set(p(comp, "power"), data.apower);
                 if ("voltage" in data) obj.set(p(comp, "voltage"), data.voltage);
                 if ("current" in data) obj.set(p(comp, "current"), data.current);
               }
-              if (data.temperature && "tC" in data.temperature)
-                obj.set(p(comp, "temperature"), data.temperature.tC);
+              if (data.temperature && "tC" in data.temperature) obj.set(p(comp, "temperature"), data.temperature.tC);
               break;
             }
             case "light": {
@@ -645,9 +623,7 @@ export default function (plugin: PluginAPI) {
     trackFirmware = value as boolean;
     saveConfig();
     configObject.set("config.trackFirmware", value);
-    plugin.log.info(
-      `Firmware tracking ${trackFirmware ? "enabled" : "disabled"} (takes effect on next reload)`,
-    );
+    plugin.log.info(`Firmware tracking ${trackFirmware ? "enabled" : "disabled"} (takes effect on next reload)`);
   });
 
   plugin.on("stop", async () => {
