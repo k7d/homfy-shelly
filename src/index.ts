@@ -361,7 +361,7 @@ export default function (plugin: PluginAPI) {
         define(comp, "power", { type: "float", writable: false });
         define(comp, "voltage", { type: "float", writable: false });
         define(comp, "current", { type: "float", writable: false });
-        define(comp, "energy", { type: "float", writable: false });
+        define(comp, "energy", { type: "float", writable: false, statistics: "total" });
       }
       define(comp, "temperature", { type: "float", writable: false });
 
