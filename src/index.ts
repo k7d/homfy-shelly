@@ -2,7 +2,14 @@
 // Supports Gen2 devices via auto-detected components.
 //
 // Configs are stored in ~/.homfy/config/shelly/<object-id>.json
-// New devices are auto-discovered via mDNS and saved automatically.
+// New devices are discovered and saved automatically:
+//   mDNS      — always listening for _shelly._tcp and _http._tcp announcements,
+//               re-querying every config.discoveryInterval ms. Recent Gen2
+//               firmware on Wi-Fi often only announces at boot or on config
+//               changes and ignores queries, so mDNS alone misses devices.
+//   HTTP scan — probes http://<ip>/shelly on every local IPv4 subnet (capped
+//               at /24). Runs on first load and on demand via the scanNetwork
+//               action. Also updates hosts of known devices whose IP changed.
 // Uses WebSocket for real-time push updates.
 //
 // Components detected from Shelly.GetStatus:
@@ -25,8 +32,10 @@
 //   homfy get shelly.config              — view all config
 //   homfy set shelly.config.discoveryInterval 120000  — update config
 //   homfy set shelly.config.trackFirmware true        — enable firmware tracking
+//   homfy run shelly.scanNetwork                      — scan local subnets for devices
 
-import { Bonjour } from "bonjour-service";
+import { networkInterfaces } from "node:os";
+import { Bonjour, type Browser, type Service } from "bonjour-service";
 import type { PluginAPI } from "homfy";
 import { toCamelCase } from "homfy";
 
@@ -195,11 +204,26 @@ interface ProbeResult {
   components: ShellyComponentConfig[];
 }
 
-const probeShelly = async (host: string): Promise<ProbeResult | null> => {
+/** Fetch the unauthenticated `/shelly` identification endpoint. Returns null for anything that isn't a Shelly. */
+const fetchShellyInfo = async (host: string, timeoutMs: number): Promise<Record<string, any> | null> => {
   try {
-    const res = await fetch(`http://${host}/shelly`, { signal: AbortSignal.timeout(3000) });
+    const res = await fetch(`http://${host}/shelly`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
-    const data = (await res.json()) as Record<string, any>;
+    const data = (await res.json()) as unknown;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const info = data as Record<string, any>;
+    // Gen2+ report id/mac/gen, Gen1 report type/mac
+    if (typeof info.mac !== "string" || (typeof info.id !== "string" && typeof info.type !== "string")) return null;
+    return info;
+  } catch {
+    return null;
+  }
+};
+
+const probeShelly = async (host: string, info?: Record<string, any>): Promise<ProbeResult | null> => {
+  try {
+    const data = info ?? (await fetchShellyInfo(host, 3000));
+    if (!data) return null;
     const gen = data.gen ?? 1;
     if (gen < 2) return null;
 
@@ -268,6 +292,52 @@ const probeShelly = async (host: string): Promise<ProbeResult | null> => {
   }
 };
 
+// ── Subnet scan helpers ─────────────────────────────────────
+
+const SCAN_CONCURRENCY = 128;
+const SCAN_TIMEOUT_MS = 2000;
+
+const ipToInt = (ip: string): number =>
+  ip.split(".").reduce((acc, octet) => ((acc << 8) | (parseInt(octet, 10) & 0xff)) >>> 0, 0);
+
+const intToIp = (n: number): string => [n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff].join(".");
+
+/** Host addresses on every non-internal IPv4 subnet, capped at /24 around our own address. */
+const scanTargets = (): string[] => {
+  const hosts = new Set<string>();
+  for (const addrs of Object.values(networkInterfaces())) {
+    for (const a of addrs ?? []) {
+      if (a.family !== "IPv4" || a.internal || a.address.startsWith("169.254.")) continue;
+      const ip = ipToInt(a.address);
+      let mask = ipToInt(a.netmask);
+      if (mask < 0xffffff00) mask = 0xffffff00;
+      const network = (ip & mask) >>> 0;
+      const broadcast = (network | (~mask >>> 0)) >>> 0;
+      for (let h = network + 1; h < broadcast; h++) {
+        if (h !== ip) hosts.add(intToIp(h));
+      }
+    }
+  }
+  return [...hosts];
+};
+
+/** Run `fn` over `items` with at most `limit` calls in flight. */
+const runPool = async <T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> => {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await fn(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+};
+
+const toObjectId = (shellyId: string): string => shellyId.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+
+/** IPv4 address a service was announced from. */
+const serviceHost = (service: Service): string | null => {
+  if (service.referer?.family === "IPv4") return service.referer.address;
+  return service.addresses?.find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) ?? null;
+};
+
 // ── Plugin ──────────────────────────────────────────────────
 
 const INPUT_EVENT_NAMES = ["buttonDown", "buttonUp", "push", "doublePush", "longPush"] as const;
@@ -307,21 +377,34 @@ export default function (plugin: PluginAPI) {
     value: trackFirmware,
   });
 
-  const saveConfig = () => {
+  const updatePluginConfig = (patch: Record<string, unknown>) => {
     const existing = plugin.config.load<Record<string, unknown>>(plugin.pluginId) ?? {};
-    plugin.config.save(plugin.pluginId, { ...existing, discoveryInterval, trackFirmware });
+    plugin.config.save(plugin.pluginId, { ...existing, ...patch });
+  };
+  const saveConfig = () => updatePluginConfig({ discoveryInterval, trackFirmware });
+
+  // Merge into the stored file so keys written by Homfy (such as the object name) survive
+  const saveDeviceConfig = (id: string, deviceConfig: ShellyDeviceConfig) => {
+    const existing = plugin.config.load<Record<string, unknown>>(id) ?? {};
+    plugin.config.save(id, { ...existing, ...deviceConfig });
   };
 
-  const wsConnections: WsConnection[] = [];
-  const registeredObjects = new Set<string>();
+  interface Device {
+    readonly config: ShellyDeviceConfig;
+    /** Point the device at a new address and reconnect. */
+    setHost(host: string): void;
+    close(): void;
+  }
+
+  const devices = new Map<string, Device>();
+  let stopped = false;
 
   // ── Register an object ──────────────────────────────────
 
   const setupObject = (id: string, deviceConfig: ShellyDeviceConfig, displayName: string) => {
-    if (registeredObjects.has(id)) return;
-    registeredObjects.add(id);
+    if (devices.has(id)) return;
 
-    const { host, components } = deviceConfig;
+    const { components } = deviceConfig;
     const obj = plugin.registerObject(id, { name: displayName });
 
     // Group components by type for single/multi naming
@@ -367,7 +450,7 @@ export default function (plugin: PluginAPI) {
 
       obj.onSet(p(comp, "on"), async (value) => {
         try {
-          await rpc(host, "Switch.Set", { id: comp.id, on: value });
+          await rpc(deviceConfig.host, "Switch.Set", { id: comp.id, on: value });
           obj.set(p(comp, "on"), value as boolean);
           plugin.log.info(`${id} ${prefix(comp)} → ${value ? "ON" : "OFF"}`);
         } catch (e) {
@@ -401,7 +484,7 @@ export default function (plugin: PluginAPI) {
 
       obj.onSet(p(comp, "position"), async (value) => {
         try {
-          await rpc(host, "Cover.GoToPosition", { id: comp.id, pos: value });
+          await rpc(deviceConfig.host, "Cover.GoToPosition", { id: comp.id, pos: value });
           plugin.log.info(`${id} ${prefix(comp)} → position ${value}`);
         } catch (e) {
           plugin.log.error(`Failed to set ${id} cover position: ${(e as Error).message}`);
@@ -417,7 +500,7 @@ export default function (plugin: PluginAPI) {
 
       obj.onSet(p(comp, "on"), async (value) => {
         try {
-          await rpc(host, "Light.Set", { id: comp.id, on: value });
+          await rpc(deviceConfig.host, "Light.Set", { id: comp.id, on: value });
           obj.set(p(comp, "on"), value as boolean);
           plugin.log.info(`${id} ${prefix(comp)} → ${value ? "ON" : "OFF"}`);
         } catch (e) {
@@ -427,7 +510,7 @@ export default function (plugin: PluginAPI) {
 
       obj.onSet(p(comp, "brightness"), async (value) => {
         try {
-          await rpc(host, "Light.Set", { id: comp.id, brightness: value });
+          await rpc(deviceConfig.host, "Light.Set", { id: comp.id, brightness: value });
           obj.set(p(comp, "brightness"), value as number);
           plugin.log.info(`${id} ${prefix(comp)} → brightness ${value}`);
         } catch (e) {
@@ -470,8 +553,14 @@ export default function (plugin: PluginAPI) {
 
     // ── WebSocket ─────────────────────────────────────────
 
+    let ws: WsConnection | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
     const connect = () => {
-      const ws = connectWs(
+      reconnectTimer = null;
+      if (stopped) return;
+      const host = deviceConfig.host;
+      ws = connectWs(
         host,
         (type, compId, data) => {
           const comp = compLookup.get(`${type}:${compId}`);
@@ -531,18 +620,37 @@ export default function (plugin: PluginAPI) {
         },
         (err) => plugin.log.error(`WS ${id} (${host}): ${err.message}`),
         () => {
+          ws = null;
           plugin.log.warn(`WS ${id} (${host}) disconnected, reconnecting in 5s`);
           resetProperties();
-          setTimeout(connect, 5000);
+          reconnectTimer = setTimeout(connect, 5000);
         },
       );
-      wsConnections.push(ws);
     };
+
+    const close = () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      ws?.close();
+      ws = null;
+    };
+
+    devices.set(id, {
+      config: deviceConfig,
+      setHost(host) {
+        if (host === deviceConfig.host) return;
+        close();
+        deviceConfig.host = host;
+        resetProperties();
+        connect();
+      },
+      close,
+    });
 
     connect();
 
     const summary = [...byType.entries()].map(([t, cs]) => `${cs.length} ${t}`).join(", ");
-    plugin.log.info(`Registered ${id} at ${host} [${summary}]`);
+    plugin.log.info(`Registered ${id} at ${deviceConfig.host} [${summary}]`);
   };
 
   // ── Load known objects from disk ────────────────────────
@@ -558,56 +666,186 @@ export default function (plugin: PluginAPI) {
     return ids.length;
   };
 
-  // ── mDNS discovery ──────────────────────────────────────
+  // ── Add or update a discovered device ───────────────────
 
+  type DiscoverySource = "mDNS" | "scan";
+  type DiscoveryOutcome = { id: string; result: "added" | "moved" | "known" };
+
+  // Hosts that answered as Gen1 or non-Shelly, skipped by mDNS until the next scan
+  const unsupportedHosts = new Set<string>();
+  const pendingHosts = new Map<string, Promise<DiscoveryOutcome | null>>();
+
+  const addDiscoveredHost = async (
+    host: string,
+    source: DiscoverySource,
+    info?: Record<string, any>,
+  ): Promise<DiscoveryOutcome | null> => {
+    const probe = await probeShelly(host, info);
+    if (stopped) return null;
+    if (!probe) {
+      unsupportedHosts.add(host);
+      return null;
+    }
+    unsupportedHosts.delete(host);
+
+    const id = toObjectId(probe.id);
+    const existing = devices.get(id);
+    if (existing) {
+      if (existing.config.host === host) return { id, result: "known" };
+      const oldHost = existing.config.host;
+      existing.setHost(host);
+      saveDeviceConfig(id, existing.config);
+      plugin.log.info(`${id} moved from ${oldHost} to ${host} (${source})`);
+      return { id, result: "moved" };
+    }
+
+    const deviceConfig: ShellyDeviceConfig = {
+      host,
+      model: probe.model,
+      mac: probe.mac,
+      components: probe.components,
+    };
+    saveDeviceConfig(id, deviceConfig);
+    setupObject(id, deviceConfig, probe.name);
+
+    const summary = probe.components.map((c) => c.type).join(", ");
+    plugin.log.info(`Discovered (${source}): ${probe.name} (${id}) at ${host} [${summary}]`);
+    return { id, result: "added" };
+  };
+
+  /** Probe a host once at a time, sharing the result with concurrent callers. */
+  const discoverHost = (host: string, source: DiscoverySource, info?: Record<string, any>) => {
+    const pending = pendingHosts.get(host);
+    if (pending) return pending;
+    const promise = addDiscoveredHost(host, source, info)
+      .catch((e: unknown) => {
+        plugin.log.error(`Failed to add Shelly at ${host}: ${(e as Error).message}`);
+        return null;
+      })
+      .finally(() => pendingHosts.delete(host));
+    pendingHosts.set(host, promise);
+    return promise;
+  };
+
+  // ── mDNS discovery ──────────────────────────────────────
+  // One long-lived socket catches announcements sent at any time. Browsers are
+  // recreated every discoveryInterval, which re-sends the queries and lets
+  // re-announcements from known services (for example after an IP change) fire again.
+
+  let bonjour: Bonjour | null = null;
+  let browsers: Browser[] = [];
   let discoveryTimer: ReturnType<typeof setInterval> | null = null;
 
-  const runDiscovery = async () => {
+  const onService = (service: Service) => {
+    const host = serviceHost(service);
+    if (!host || unsupportedHosts.has(host)) return;
+    // _http._tcp is shared with every web server; Shellies use their id as the instance name
+    if (service.type === "http" && !/^shelly/i.test(service.name)) return;
+    if (service.txt?.gen === "1") return;
+
+    const known = devices.get(toObjectId(service.name));
+    if (known?.config.host === host) return;
+    void discoverHost(host, "mDNS");
+  };
+
+  const refreshMdns = () => {
+    const mdns = bonjour;
+    if (!mdns || stopped) return;
+    for (const browser of browsers) browser.stop();
+    browsers = ["shelly", "http"].map((type) => {
+      const browser = mdns.find({ type });
+      browser.on("up", onService);
+      browser.on("srv-update", onService);
+      return browser;
+    });
+  };
+
+  const startMdns = () => {
     try {
-      const bonjour = new Bonjour();
-      const found = new Map<string, string>();
-
-      const browser = bonjour.find({ type: "shelly" }, (service) => {
-        const host = service.referer?.address ?? service.addresses?.[0];
-        if (host) found.set(host, service.name);
-      });
-
-      setTimeout(async () => {
-        browser.stop();
-        bonjour.destroy();
-
-        for (const [host] of found) {
-          const info = await probeShelly(host);
-          if (!info) continue;
-
-          const id = info.id.toLowerCase().replace(/[^a-z0-9-]/g, "-");
-          if (registeredObjects.has(id)) continue;
-
-          const deviceConfig: ShellyDeviceConfig = {
-            host,
-            model: info.model,
-            mac: info.mac,
-            components: info.components,
-          };
-
-          plugin.config.save(id, deviceConfig);
-          setupObject(id, deviceConfig, info.name);
-
-          const summary = info.components.map((c) => c.type).join(", ");
-          plugin.log.info(`Discovered: ${info.name} (${id}) at ${host} [${summary}]`);
-        }
-      }, 5000);
+      bonjour = new Bonjour({}, (err: Error) => plugin.log.warn(`mDNS: ${err.message}`));
+      refreshMdns();
     } catch (e) {
-      plugin.log.error(`Discovery failed: ${(e as Error).message}`);
+      bonjour = null;
+      plugin.log.error(`mDNS discovery failed to start: ${(e as Error).message}`);
     }
   };
+
+  const stopMdns = () => {
+    for (const browser of browsers) browser.stop();
+    browsers = [];
+    bonjour?.destroy();
+    bonjour = null;
+  };
+
+  // ── HTTP subnet scan ────────────────────────────────────
+
+  interface ScanResult {
+    scanned: number;
+    found: number;
+    added: string[];
+    moved: string[];
+    durationMs: number;
+  }
+
+  let scanInFlight: Promise<ScanResult> | null = null;
+
+  const runScan = async (): Promise<ScanResult> => {
+    const started = Date.now();
+    const targets = scanTargets();
+    plugin.log.info(`Scanning ${targets.length} address(es) for Shelly devices...`);
+
+    const found = new Set<string>();
+    const added: string[] = [];
+    const moved: string[] = [];
+
+    await runPool(targets, SCAN_CONCURRENCY, async (host) => {
+      if (stopped) return;
+      const info = await fetchShellyInfo(host, SCAN_TIMEOUT_MS);
+      if (!info) {
+        unsupportedHosts.delete(host);
+        return;
+      }
+      const outcome = await discoverHost(host, "scan", info);
+      if (!outcome) return;
+      found.add(outcome.id);
+      if (outcome.result === "added") added.push(outcome.id);
+      if (outcome.result === "moved") moved.push(outcome.id);
+    });
+
+    const durationMs = Date.now() - started;
+    plugin.log.info(
+      `Scan finished in ${(durationMs / 1000).toFixed(1)}s: ${found.size} Gen2+ Shelly device(s), ` +
+        `${added.length} new, ${moved.length} moved`,
+    );
+    return { scanned: targets.length, found: found.size, added, moved, durationMs };
+  };
+
+  const scanNetwork = (): Promise<ScanResult> => {
+    scanInFlight ??= runScan().finally(() => {
+      scanInFlight = null;
+    });
+    return scanInFlight;
+  };
+
+  configObject.defineAction("scanNetwork", () => scanNetwork());
 
   // ── Start ────────────────────────────────────────────────
 
   const knownCount = loadKnownObjects();
   plugin.log.info(`Shelly plugin started — ${knownCount} known object(s)`);
-  runDiscovery();
-  discoveryTimer = setInterval(runDiscovery, discoveryInterval);
+  startMdns();
+  discoveryTimer = setInterval(refreshMdns, discoveryInterval);
+
+  // Scan once on first load. Retry on the next start if nothing answered,
+  // for example before the OS granted local network access.
+  if (savedConfig?.initialScanDone !== true) {
+    void scanNetwork().then(
+      (result) => {
+        if (result.found > 0 && !stopped) updatePluginConfig({ initialScanDone: true });
+      },
+      (e: unknown) => plugin.log.error(`Initial scan failed: ${(e as Error).message}`),
+    );
+  }
 
   // Wire up config change handlers after discovery timer is created
   configObject.onSet("config.discoveryInterval", (value) => {
@@ -615,7 +853,7 @@ export default function (plugin: PluginAPI) {
     saveConfig();
     configObject.set("config.discoveryInterval", value);
     if (discoveryTimer) clearInterval(discoveryTimer);
-    discoveryTimer = setInterval(runDiscovery, discoveryInterval);
+    discoveryTimer = setInterval(refreshMdns, discoveryInterval);
     plugin.log.info(`Discovery interval changed to ${discoveryInterval}ms`);
   });
 
@@ -627,8 +865,10 @@ export default function (plugin: PluginAPI) {
   });
 
   plugin.on("stop", async () => {
-    for (const ws of wsConnections) ws.close();
+    stopped = true;
     if (discoveryTimer) clearInterval(discoveryTimer);
+    stopMdns();
+    for (const device of devices.values()) device.close();
     plugin.log.info("Shelly plugin stopped");
   });
 }
