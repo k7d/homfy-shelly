@@ -114,7 +114,8 @@ export default function (plugin: PluginAPI) {
   // key of the device file as a config property.
   const saveDeviceConfig = (id: string, deviceConfig: RpcDeviceConfig | BlockDeviceConfig) => {
     const main: JsonObject = { ...plugin.config.load<JsonObject>(id) };
-    const learned: JsonObject = {};
+    const deviceName = plugin.config.load<JsonObject>(modelFile(id))?.deviceName;
+    const learned: JsonObject = deviceName === undefined ? {} : { deviceName };
     for (const [key, value] of Object.entries(deviceConfig)) {
       if (value === undefined) continue;
       if (MODEL_KEYS.has(key)) learned[key] = value;
@@ -131,6 +132,15 @@ export default function (plugin: PluginAPI) {
     if (!isObject(main)) return null;
     const learned = plugin.config.load<JsonObject>(modelFile(id));
     return { ...main, ...(isObject(learned) ? learned : {}) };
+  };
+
+  /**
+   * Remember the name the device reports, used as the object's display name after a restart.
+   * Not under `name`, which Homfy uses for the object name in every config file.
+   */
+  const saveDeviceName = (id: string, deviceName: string) => {
+    const learned = plugin.config.load<JsonObject>(modelFile(id)) ?? {};
+    if (learned.deviceName !== deviceName) plugin.config.save(modelFile(id), { ...learned, deviceName });
   };
 
   const devices = new Map<string, ManagedDevice>();
@@ -205,7 +215,7 @@ export default function (plugin: PluginAPI) {
       if (id === plugin.pluginId || id.includes(".")) continue;
       const raw = loadDeviceConfig(id);
       if (!raw) continue;
-      const device = createDevice(id, raw, id);
+      const device = createDevice(id, raw, asString(raw.deviceName) || id);
       if (!device) continue;
       loaded.push(device);
       // Move components out of device files written by earlier plugin versions
@@ -266,6 +276,7 @@ export default function (plugin: PluginAPI) {
     unsupportedHosts.delete(host);
 
     const id = toObjectId(identity.id);
+    saveDeviceName(id, identity.name);
     const existing = devices.get(id);
     if (existing) {
       if (existing.config.host === host) {
@@ -434,6 +445,10 @@ export default function (plugin: PluginAPI) {
       plugin.log.info(`Registered ${device.id} at ${device.config.host} [${device.summary}]`);
     }
     plugin.log.info(`Shelly plugin started — ${loaded.length} known device(s)`);
+    // Ask devices saved before their names were stored for their name; asleep ones retry on the next start
+    for (const device of loaded) {
+      if (!asString(loadDeviceConfig(device.id)?.deviceName)) void discoverHost(device.config.host, "scan");
+    }
 
     startMdns();
     discoveryTimer = setInterval(refreshMdns, discoveryInterval);

@@ -26,6 +26,7 @@
 ### Fixed
 
 - Stop reconnecting devices after the plugin stops, and stop collecting a WebSocket handle on every reconnect.
+- Keep showing the name set on the device after Homfy restarts, instead of its id. Devices added earlier are asked for their name on the next start and show it after the following restart.
 
 ## [0.1.1] - 2026-03-23
 
