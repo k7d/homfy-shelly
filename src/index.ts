@@ -38,7 +38,7 @@
 import { Bonjour, type Browser, type Service } from "bonjour-service";
 import type { PluginAPI } from "homfy";
 import { type CoapMessage, CoapSocket } from "./block/coap.js";
-import { type BlockDeviceConfig, BlockDevice, normalizeBlockConfig } from "./block/device.js";
+import { type BlockDeviceConfig, BlockDevice, blockDeviceName, normalizeBlockConfig } from "./block/device.js";
 import {
   SCAN_CONCURRENCY,
   SCAN_TIMEOUT_MS,
@@ -50,7 +50,7 @@ import {
   toObjectId,
 } from "./discovery.js";
 import { type JsonObject, asString, field, isObject } from "./json.js";
-import { RpcDevice, type RpcDeviceConfig, normalizeRpcConfig } from "./rpc/device.js";
+import { RpcDevice, type RpcDeviceConfig, normalizeRpcConfig, rpcDeviceName } from "./rpc/device.js";
 import { OUTBOUND_PATH, type OutboundFrame, OutboundServer } from "./rpc/server.js";
 
 type ManagedDevice = RpcDevice | BlockDevice;
@@ -187,6 +187,7 @@ export default function (plugin: PluginAPI) {
     if (devices.has(id) || typeof raw.host !== "string") return null;
     const gen = typeof raw.gen === "number" ? raw.gen : Array.isArray(raw.blocks) ? 1 : 2;
     const save = (config: RpcDeviceConfig | BlockDeviceConfig) => saveDeviceConfig(id, config);
+    const saveName = (name: string) => saveDeviceName(id, name);
     const device =
       gen === 1
         ? new BlockDevice(id, normalizeBlockConfig(raw), displayName, {
@@ -196,12 +197,14 @@ export default function (plugin: PluginAPI) {
             password,
             coap,
             save,
+            saveName,
           })
         : new RpcDevice(id, normalizeRpcConfig(raw), displayName, {
             plugin,
             trackFirmware,
             password,
             save,
+            saveName,
             outboundUrl,
             claimSleepingDevices: () => claimSleepingDevices,
           });
@@ -237,7 +240,7 @@ export default function (plugin: PluginAPI) {
     if (gen >= 2) {
       const id = asString(info.id);
       if (!id) return null;
-      return { id, name: asString(info.name) || asString(info.app) || id, gen, model: asString(info.model) ?? "", mac };
+      return { id, name: rpcDeviceName(info) ?? id, gen, model: asString(info.model) ?? "", mac };
     }
     // Gen1 /shelly has no id: use the hostname from /settings
     const headers: Record<string, string> = {};
@@ -254,7 +257,7 @@ export default function (plugin: PluginAPI) {
     if (!hostname) return null;
     return {
       id: hostname,
-      name: asString(field(settings, "name")) || hostname,
+      name: blockDeviceName(settings) ?? hostname,
       gen,
       model: asString(info.type) ?? "",
       mac,

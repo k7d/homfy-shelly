@@ -40,6 +40,8 @@ export interface RpcDeviceContext {
   password?: string;
   /** Persist the device config */
   save(config: RpcDeviceConfig): void;
+  /** Remember the device's name */
+  saveName(name: string): void;
   /** URL of the outbound WebSocket server as seen from `host`, or null if it isn't running */
   outboundUrl(host: string): Promise<string | null>;
   /** Replace an outbound WebSocket that points to another server */
@@ -74,6 +76,10 @@ export const normalizeRpcConfig = (raw: JsonObject): RpcDeviceConfig => {
   };
 };
 
+/** The name a Gen2+ device shows, from Shelly.GetDeviceInfo or /shelly. */
+export const rpcDeviceName = (info: unknown): string | null =>
+  asString(field(info, "name")) || asString(field(info, "app")) || asString(field(info, "id")) || null;
+
 export class RpcDevice {
   private readonly homfy: HomfyDevice;
   private client: RpcClient | null = null;
@@ -94,7 +100,12 @@ export class RpcDevice {
     displayName: string,
     private readonly ctx: RpcDeviceContext,
   ) {
-    this.homfy = new HomfyDevice(ctx.plugin, id, displayName, ctx.trackFirmware);
+    this.homfy = new HomfyDevice(ctx.plugin, id, displayName, ctx.trackFirmware, {
+      write: async (name) => {
+        await this.call("Sys.SetConfig", { config: { device: { name } } });
+      },
+      save: ctx.saveName,
+    });
   }
 
   get sleeping(): boolean {
@@ -250,6 +261,8 @@ export class RpcDevice {
     if (this.config.mac && mac && mac.toLowerCase() !== this.config.mac.toLowerCase()) {
       throw new Error(`found ${String(field(info, "id"))} instead`);
     }
+    const name = rpcDeviceName(info);
+    if (name) this.homfy.setDisplayName(name);
     const config = await client.call("Shelly.GetConfig");
     const status = await client.call("Shelly.GetStatus");
     if (!isObject(config) || !isObject(status)) throw new Error("unexpected status response");

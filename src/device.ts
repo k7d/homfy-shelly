@@ -13,6 +13,14 @@ export interface FirmwareInfo {
   updateAvailable?: boolean | null;
 }
 
+/** How a device's own name is written and remembered. */
+export interface DeviceNames {
+  /** Write a new name to the device; throws when it can't. */
+  write(name: string): Promise<void>;
+  /** Remember the name for the next start. */
+  save(name: string): void;
+}
+
 export class HomfyDevice {
   private readonly obj: ObjectHandle;
   private readonly defined = new Set<string>();
@@ -27,10 +35,15 @@ export class HomfyDevice {
   constructor(
     private readonly plugin: PluginAPI,
     readonly id: string,
-    displayName: string,
+    private displayName: string,
     private readonly trackFirmware: boolean,
+    private readonly names: DeviceNames,
   ) {
     this.obj = plugin.registerObject(id, { name: displayName });
+    this.obj.onDisplayNameSet(async (name) => {
+      await names.write(name);
+      this.setDisplayName(name);
+    });
     this.defineOnce("online", { type: "boolean", writable: false });
     if (trackFirmware) {
       this.defineOnce("firmware.installedVersion", { type: "string", writable: false });
@@ -100,6 +113,14 @@ export class HomfyDevice {
     if (!name) return false;
     this.obj.emitEvent(name);
     return true;
+  }
+
+  /** Show and remember the name the device reports, for example after a rename in the Shelly app. */
+  setDisplayName(name: string): void {
+    if (name === this.displayName) return;
+    this.displayName = name;
+    this.obj.setDisplayName(name);
+    this.names.save(name);
   }
 
   setOnline(online: boolean): void {

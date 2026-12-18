@@ -13,6 +13,7 @@
 - `online` property on every device.
 - `returnedEnergy`, `powerFactor`, `frequency` and `errors` on metering switches and covers, `slatPosition` and `open()`, `close()` and `stop()` actions on covers, and `triplePush` events on inputs.
 - Passwords for protected devices, from `password` (and `username` for Gen1) in the plugin or device config file.
+- Rename devices from Homfy, and show names changed in the Shelly app once the device reports the change. Requires a Homfy release with display-name support.
 
 ### Changed
 

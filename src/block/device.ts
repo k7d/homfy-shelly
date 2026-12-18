@@ -44,6 +44,8 @@ export interface BlockDeviceContext {
   password?: string;
   coap: CoapSocket;
   save(config: BlockDeviceConfig): void;
+  /** Remember the device's name */
+  saveName(name: string): void;
 }
 
 const HTTP_CIT_D_MIN_FIRMWARE = 20210302;
@@ -74,6 +76,10 @@ const sleepPeriodFromSettings = (settings: unknown): number => {
   return period * (unit === "h" ? 3600 : 60);
 };
 
+/** The name a Gen1 device shows, from /settings. */
+export const blockDeviceName = (settings: unknown): string | null =>
+  asString(field(settings, "name")) || asString(field(settings, "device", "hostname")) || null;
+
 export class BlockDevice {
   private readonly homfy: HomfyDevice;
   private stopped = false;
@@ -99,7 +105,12 @@ export class BlockDevice {
     displayName: string,
     private readonly ctx: BlockDeviceContext,
   ) {
-    this.homfy = new HomfyDevice(ctx.plugin, id, displayName, ctx.trackFirmware);
+    this.homfy = new HomfyDevice(ctx.plugin, id, displayName, ctx.trackFirmware, {
+      write: async (name) => {
+        await this.http("settings", { name });
+      },
+      save: ctx.saveName,
+    });
   }
 
   get sleeping(): boolean {
@@ -239,6 +250,8 @@ export class BlockDevice {
         throw new Error(`found another device (${mac}) instead`);
       }
       const settings = await this.http("settings");
+      const name = blockDeviceName(settings);
+      if (name) this.homfy.setDisplayName(name);
       const fw = field(shelly, "fw");
       const blocks = describeBlocks(await this.fetchCitD(fw));
       if (blocks.length === 0) throw new Error("no CoIoT description (cit/d)");
